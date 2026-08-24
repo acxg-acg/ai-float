@@ -6,18 +6,19 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ChevronLeft, Copy, History, MoreHorizontal, Pencil, Plus, RotateCcw, Send, Sun, WandSparkles, X } from "lucide-react";
-import { continueMix, editMixTurn, generateMixReply, mixTurnRawText, refreshMixOpening, regenerateMixTail, rerollMixReply, runMixSessionEnd, truncateMixAfterTurn } from "@/lib/mixology/engine";
+import { continueMix, editMixTurn, generateMixReply, MIX_REPAIR_EVENT, mixTurnRawText, refreshMixOpening, regenerateMixTail, rerollMixReply, runMixEditSync, runMixSessionEnd, truncateMixAfterTurn, type MixRepairEventDetail } from "@/lib/mixology/engine";
 import { getMixMaterial, getMixSession, listMixPickables, MIX_CABINET_UPDATED_EVENT, resolveMixRecipeMaterials, saveMixSession } from "@/lib/mixology/storage";
 import { applyMixMacros, MIX_DEFAULT_USER_NAME } from "@/lib/mixology/assembler";
 import { buildMixConditionContext, pickActiveMixMaterials } from "@/lib/mixology/state";
 import { scopeMixCss } from "@/lib/mixology/css-scope";
-import { MIX_KIND_LABELS, MIX_SLOT_ORDER, mixEncoreRenderHtml, mixPanelLayoutOf, mixSlotEntries, mixTurnEncoreBlocks, mixTurnTicketBlocks, type MixCharacterCard, type MixFilterRule, type MixMaterialKind, type MixMechanismMaterial, type MixPanelLayout, type MixSession, type MixSlotEntry, type MixState, type MixTicketMaterial, type MixTurn } from "@/lib/mixology/types";
+import { MIX_KIND_LABELS, MIX_SLOT_ORDER, mixEncoreRenderHtml, mixPanelLayoutOf, mixPanelSlotOf, mixSlotEntries, mixTurnEncoreBlocks, mixTurnTicketBlocks, type MixCharacterCard, type MixFilterRule, type MixMaterialKind, type MixMechanismMaterial, type MixPanelLayout, type MixSession, type MixSlotEntry, type MixState, type MixTicketMaterial, type MixTurn } from "@/lib/mixology/types";
 import { applyMixFilterRules, mixStreamText } from "@/lib/mixology/prose";
 import { MixProseView } from "./prose-view";
 import { MixRichText } from "./rich-text";
 import { KindGlyph, MixConfirm } from "./mixology-shared";
 import { MixTicketFrame } from "./ticket-frame";
-import { MixMechanismPanel } from "./mechanism-panel";
+import { MixMechanismInline, MixMechanismPanel } from "./mechanism-panel";
+import { MixSlotEditor } from "./slot-editor";
 
 /** 当前真正挂着的对局：严格模式的重复挂载靠它区分「真退出」与「假卸载」 */
 const liveMixGames = new Set<string>();
@@ -126,8 +127,44 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     const liveFrameRef = useRef(0);
     const busyRef = useRef(false);
     const [editing, setEditing] = useState<{ id: string; draft: string } | null>(null);
+    /**
+     * 编辑弹层的键盘适配（iOS）：弹层高、输入框更高，键盘一出 WebKit 会滚动整页
+     * 去追光标，把弹层标题顶出屏幕（偶发，取决于光标位置与时序）。两手处理：
+     * ① 给遮罩垫 padding-bottom = 键盘高度，弹层整体抬到键盘上方（78% 上限
+     *    按剩余高度算，整个弹层都在可视区里，iOS 就没有追光标的理由）；
+     * ② 页面还是被蹭走的话（visualViewport 偏移/window 滚动），立刻拉回。
+     */
+    const editMaskRef = useRef<HTMLDivElement | null>(null);
+    useEffect(() => {
+        if (!editing || typeof window === "undefined") return;
+        const vv = window.visualViewport;
+        let raf = 0;
+        const sync = () => {
+            raf = 0;
+            const inset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+            const mask = editMaskRef.current;
+            if (mask) mask.style.paddingBottom = inset > 40 ? `${inset}px` : "";
+            if (window.scrollY || (vv && vv.offsetTop > 1)) window.scrollTo(0, 0);
+        };
+        const request = () => { if (!raf) raf = requestAnimationFrame(sync); };
+        sync();
+        vv?.addEventListener("resize", request);
+        vv?.addEventListener("scroll", request);
+        window.addEventListener("scroll", request);
+        return () => {
+            if (raf) cancelAnimationFrame(raf);
+            vv?.removeEventListener("resize", request);
+            vv?.removeEventListener("scroll", request);
+            window.removeEventListener("scroll", request);
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- 只关心开/关，别在每次敲字时重挂监听
+    }, [Boolean(editing)]);
     const [confirm, setConfirm] = useState<{ type: "rewind" | "edit"; turnId: string } | null>(null);
+    /** 编辑完角色回复后待确认的「同步给机括」：存的是刚编辑的那一轮 id */
+    const [editSyncId, setEditSyncId] = useState<string | null>(null);
     const [recipeOpen, setRecipeOpen] = useState(false);
+    /** 局内的叠层编辑：排序 / 生效条件 / 移除，和吧台同一套编辑器 */
+    const [slotEdit, setSlotEdit] = useState<MixMaterialKind | null>(null);
     const [slotPick, setSlotPick] = useState<MixMaterialKind | null>(null);
     const [wheelIndex, setWheelIndex] = useState(0);
     /**
@@ -141,6 +178,22 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         window.addEventListener(MIX_CABINET_UPDATED_EVENT, bump);
         return () => window.removeEventListener(MIX_CABINET_UPDATED_EVENT, bump);
     }, []);
+    /**
+     * 状态栏补写提示：补写是流式结束后追加的一次模型往返，屏幕上没有任何
+     * 东西在动——引擎广播事件，这里挂一个半透明小 toast 告诉用户在补什么。
+     */
+    const [repairNote, setRepairNote] = useState<string | null>(null);
+    useEffect(() => {
+        const onRepair = (event: Event) => {
+            const detail = (event as CustomEvent<MixRepairEventDetail>).detail;
+            if (!detail || detail.sessionId !== sessionId) return;
+            setRepairNote(detail.done ? null : detail.name ?? "");
+        };
+        window.addEventListener(MIX_REPAIR_EVENT, onRepair);
+        return () => window.removeEventListener(MIX_REPAIR_EVENT, onRepair);
+    }, [sessionId]);
+    // 兜底：这轮怎么收场的都别让 toast 挂着（引擎侧异常路径已在 finally 里收过一道）
+    useEffect(() => { if (!busy) setRepairNote(null); }, [busy]);
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const abortRef = useRef<AbortController | null>(null);
     const wheelRef = useRef<HTMLDivElement | null>(null);
@@ -237,6 +290,49 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     }, [session, cabinetTick]);
 
     /**
+     * 按挂点分组：float 走悬浮层（老形态），header/inputbar-* 由宿主画按钮开合，
+     * flow-* 作为内嵌卡进滚动流。按钮与容器都是宿主画的，沙盒只管格子里的内容。
+     */
+    const slotGroups = useMemo(() => {
+        const groups = {
+            float: [] as typeof panels,
+            header: [] as typeof panels,
+            "inputbar-left": [] as typeof panels,
+            "inputbar-right": [] as typeof panels,
+            "flow-top": [] as typeof panels,
+            "flow-bottom": [] as typeof panels,
+        };
+        for (const item of panels) groups[mixPanelSlotOf(item.layout)].push(item);
+        return groups;
+    }, [panels]);
+
+    /**
+     * 回传轮数：默认不限（全部历史都发给模型），玩家在修改方案弹窗里调了才裁。
+     * 只裁请求内容，存储与界面回放完整；随对局保存。
+     */
+    const [histOpen, setHistOpen] = useState(false);
+    const setHistoryLimit = useCallback((limit: number | undefined) => {
+        const current = getMixSession(sessionId);
+        if (!current) return;
+        const next: MixSession = { ...current };
+        if (limit && limit > 0) next.historyLimit = Math.floor(limit);
+        else delete next.historyLimit;
+        saveMixSession(next);
+        setSession(getMixSession(sessionId));
+    }, [sessionId]);
+
+    /** 按钮位面板的开合，按局记忆；关着的不渲染（要留住的状态放机括存储桶） */
+    const dockOpen = session?.panelOpen ?? {};
+    const toggleDock = useCallback((materialId: string) => {
+        const current = getMixSession(sessionId);
+        if (!current) return;
+        const next = { ...(current.panelOpen ?? {}) };
+        next[materialId] = !next[materialId];
+        saveMixSession({ ...current, panelOpen: next });
+        setSession(getMixSession(sessionId));
+    }, [sessionId]);
+
+    /**
      * 机括界面的逃生口。摆放完全交给创作者之后，理论上存在"一块面板糊满整个屏幕、
      * 连输入框都点不到"的材料——不靠限制排版来防，靠这里一键收掉、一键归位。
      */
@@ -292,11 +388,15 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         return vars as CSSProperties;
     }, [session?.state]);
 
+    /** 上一次 scroll 事件时的位置：撒手判定靠它识别滚动方向 */
+    const lastTopRef = useRef(0);
+
     /** 按当前落点滚一次 */
     const applyStick = useCallback(() => {
         const el = scrollRef.current;
         if (!el || stickRef.current === "free") return;
         el.scrollTop = stickRef.current === "top" ? 0 : el.scrollHeight;
+        lastTopRef.current = el.scrollTop;
     }, []);
 
     /**
@@ -361,13 +461,23 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
     const markGesture = useCallback(() => { gestureAtRef.current = Date.now(); }, []);
     const handleScroll = useCallback(() => {
         const el = scrollRef.current;
-        if (!el || stickRef.current === "free") return;
+        if (!el) return;
+        const prevTop = lastTopRef.current;
+        lastTopRef.current = el.scrollTop;
+        if (stickRef.current === "free") return;
         const gapTop = el.scrollTop;
         const gapBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
         const stuck = stickRef.current === "top" ? gapTop <= 8 : gapBottom <= 8;
         if (stuck) return;
-        // 1.6s 覆盖触摸惯性滚动的尾巴：手指离屏后 scroll 事件还会飘一阵
-        if (Date.now() - gestureAtRef.current < 1600) stickRef.current = "free";
+        // 用户意图两条通路缺一不可：
+        // ① 手势（滚轮/触摸/按压，1.6s 覆盖惯性尾巴）——但手指落在小票/小剧场/画布的
+        //    iframe 上时触摸事件被沙盒吃掉、不冒泡，外层什么都收不到；
+        // ② 方向启发兜住 ① 的盲区：贴底时 scrollTop 变小（在往上挪）、贴顶时变大，
+        //    只有用户滚动才会朝"背离锚点"的方向动——内容重排只会把落点甩远，不会反向。
+        const movedAway = stickRef.current === "bottom"
+            ? el.scrollTop < prevTop - 1
+            : el.scrollTop > prevTop + 1;
+        if (movedAway || Date.now() - gestureAtRef.current < 1600) stickRef.current = "free";
         else applyStick();
     }, [applyStick]);
 
@@ -515,7 +625,37 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         // 编辑的是玩家发言：直接续生成新回复；编辑角色回复则到此为止
         if (target?.role === "user") {
             void run((signal, _commit, onDelta) => regenerateMixTail(sessionId, signal, onDelta));
+            return;
         }
+        // 编辑的是角色回复且本局带钩子机括：把新原文交给机括重新收数
+        // （机括的标记行只有它自己的钩子认得，不重跑的话补写的标记行会留在正文里裸奔）。
+        // 常规情形直接静默替换；只有替换有代价（面板手改过会被滚掉）或做不到
+        // （不是最后生成的那一轮，底稿失效）时才弹窗问。
+        if (target?.role === "assistant") {
+            const hasHooked = mixSlotEntries(session.recipe.slots, "mechanism")
+                .some((e) => {
+                    const m = getMixMaterial(e.materialId);
+                    return m?.kind === "mechanism" && Boolean(m.script?.trim());
+                });
+            if (hasHooked) {
+                const fresh = getMixSession(sessionId) ?? session;
+                const canReplace = fresh.mechanismStorePrevTurn === editing.id && Boolean(fresh.mechanismStorePrev);
+                const untouched = canReplace
+                    && JSON.stringify(fresh.mechanismStore ?? {}) === JSON.stringify(fresh.mechanismStorePost ?? {});
+                if (untouched) doEditSync(editing.id, "replace");
+                else setEditSyncId(editing.id);
+            }
+        }
+    };
+
+    const doEditSync = (turnId: string, mode: "replace" | "append") => {
+        setEditSyncId(null);
+        void runMixEditSync(sessionId, turnId, mode).then((ok) => {
+            setSession(getMixSession(sessionId));
+            onToast(ok
+                ? (mode === "replace" ? "已替换：机括按编辑后的原文重新记了这一轮。" : "已追加：机括按编辑后的原文补记了一轮。")
+                : "同步失败，这一轮没有变化。");
+        });
     };
 
     /**
@@ -603,6 +743,18 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
         onToast("已清空这一格，下一轮生效。");
     };
 
+    // 本局小票里勾了「记住」的项：叠层编辑器里变量条件的可选项。
+    // 每次渲染现算——小票就几件，比为它多背一个 memo 依赖划算
+    const slotVarNames: string[] = [];
+    for (const entry of mixSlotEntries(session.recipe.slots, "ticket")) {
+        const mat = getMixMaterial(entry.materialId);
+        if (mat?.kind !== "ticket") continue;
+        for (const item of mat.vars ?? []) {
+            const name = item.name.trim();
+            if (name && !slotVarNames.includes(name)) slotVarNames.push(name);
+        }
+    }
+
     /**
      * 按块取皮：块的供稿材料还在场就用它现在的皮（原地改版全局换皮的特性保留）；
      * 不在场了优先用对局档案里的退役快照，档案缺失（老数据）再找酒柜里同 id 的
@@ -667,6 +819,19 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
             <div className="mix-game-header">
                 <button type="button" className="mix-icon-btn" onClick={onBack} aria-label="返回"><ChevronLeft size={20} /></button>
                 <div className="mix-game-title">{session.charName}</div>
+                {slotGroups.header.map(({ material, layout }) => (
+                    <button
+                        key={material.id}
+                        type="button"
+                        className="mix-icon-btn mix-slot-btn"
+                        data-on={dockOpen[material.id] ? "true" : undefined}
+                        onClick={() => toggleDock(material.id)}
+                        aria-label={material.name}
+                        title={material.name}
+                    >
+                        {layout.icon || "◈"}
+                    </button>
+                ))}
                 <button type="button" className="mix-icon-btn" onClick={() => setBgTuneOpen((v) => !v)} aria-label="背景观感" title="背景观感">
                     <Sun size={19} />
                 </button>
@@ -705,6 +870,24 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                 </>
             ) : null}
             <StateBar state={session.state ?? {}} />
+            {!panelsHidden && slotGroups.header.some(({ material }) => dockOpen[material.id]) ? (
+                <div className="mix-dock-drop" data-from="header">
+                    {slotGroups.header.filter(({ material }) => dockOpen[material.id]).map(({ material, layout }) => (
+                        <MixMechanismInline
+                            key={material.id}
+                            materialId={material.id}
+                            name={material.name}
+                            html={material.panelHtml ?? ""}
+                            state={session.state ?? {}}
+                            store={session.mechanismStore?.[material.id] ?? {}}
+                            plateDefault={layout.plate !== false}
+                            onStore={handlePanelStore}
+                            onState={handlePanelState}
+                            onSay={handlePanelSay}
+                        />
+                    ))}
+                </div>
+            ) : null}
             <div
                 className="mix-game-scroll"
                 ref={scrollRef}
@@ -720,6 +903,21 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                         <MixRichText text={assets.canvasHtml} />
                     </div>
                 ) : null}
+                {slotGroups["flow-top"].map(({ material, layout }) => (
+                    <div className="mix-flow-panel" data-at="top" key={material.id}>
+                        <MixMechanismInline
+                            materialId={material.id}
+                            name={material.name}
+                            html={material.panelHtml ?? ""}
+                            state={session.state ?? {}}
+                            store={session.mechanismStore?.[material.id] ?? {}}
+                            plateDefault={layout.plate !== false}
+                            onStore={handlePanelStore}
+                            onState={handlePanelState}
+                            onSay={handlePanelSay}
+                        />
+                    </div>
+                ))}
                 {session.turns.map((turn, idx) => {
                     const isLast = idx === session.turns.length - 1;
                     const actions = (
@@ -758,15 +956,30 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                         </div>
                     );
                 })() : null}
+                {slotGroups["flow-bottom"].map(({ material, layout }) => (
+                    <div className="mix-flow-panel" data-at="bottom" key={material.id}>
+                        <MixMechanismInline
+                            materialId={material.id}
+                            name={material.name}
+                            html={material.panelHtml ?? ""}
+                            state={session.state ?? {}}
+                            store={session.mechanismStore?.[material.id] ?? {}}
+                            plateDefault={layout.plate !== false}
+                            onStore={handlePanelStore}
+                            onState={handlePanelState}
+                            onSay={handlePanelSay}
+                        />
+                    </div>
+                ))}
                 {assets.encoreStatics.map((item) => (
                     <div className="mix-encore-inline" key={item.id}>
                         <MixRichText text={item.html} />
                     </div>
                 ))}
             </div>
-            {panels.length && !panelsHidden ? (
+            {slotGroups.float.length && !panelsHidden ? (
                 <div className="mix-panel-layer">
-                    {panels.map(({ material, layout }) => (
+                    {slotGroups.float.map(({ material, layout }) => (
                         <MixMechanismPanel
                             key={material.id}
                             materialId={material.id}
@@ -783,7 +996,44 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                     ))}
                 </div>
             ) : null}
+            {!panelsHidden && [...slotGroups["inputbar-left"], ...slotGroups["inputbar-right"]].some(({ material }) => dockOpen[material.id]) ? (
+                <div className="mix-dock-drop" data-from="input">
+                    {[...slotGroups["inputbar-left"], ...slotGroups["inputbar-right"]].filter(({ material }) => dockOpen[material.id]).map(({ material, layout }) => (
+                        <MixMechanismInline
+                            key={material.id}
+                            materialId={material.id}
+                            name={material.name}
+                            html={material.panelHtml ?? ""}
+                            state={session.state ?? {}}
+                            store={session.mechanismStore?.[material.id] ?? {}}
+                            plateDefault={layout.plate !== false}
+                            onStore={handlePanelStore}
+                            onState={handlePanelState}
+                            onSay={handlePanelSay}
+                        />
+                    ))}
+                </div>
+            ) : null}
+            {repairNote !== null ? (
+                <div className="mix-repair-toast" role="status">
+                    <span className="mix-repair-dots" aria-hidden="true"><i /><i /><i /></span>
+                    {repairNote ? `「${repairNote}」状态栏补写中` : "状态栏补写中"}
+                </div>
+            ) : null}
             <div className="mix-game-inputbar">
+                {slotGroups["inputbar-left"].map(({ material, layout }) => (
+                    <button
+                        key={material.id}
+                        type="button"
+                        className="mix-icon-btn mix-slot-btn"
+                        data-on={dockOpen[material.id] ? "true" : undefined}
+                        onClick={() => toggleDock(material.id)}
+                        aria-label={material.name}
+                        title={material.name}
+                    >
+                        {layout.icon || "◈"}
+                    </button>
+                ))}
                 <button
                     type="button"
                     className="mix-icon-btn"
@@ -818,6 +1068,19 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                 >
                     <WandSparkles size={18} />
                 </button>
+                {slotGroups["inputbar-right"].map(({ material, layout }) => (
+                    <button
+                        key={material.id}
+                        type="button"
+                        className="mix-icon-btn mix-slot-btn"
+                        data-on={dockOpen[material.id] ? "true" : undefined}
+                        onClick={() => toggleDock(material.id)}
+                        aria-label={material.name}
+                        title={material.name}
+                    >
+                        {layout.icon || "◈"}
+                    </button>
+                ))}
                 <button type="button" className="mix-send-btn" onClick={handleSend} disabled={busy || !input.trim()} aria-label="发送">
                     <Send size={16} />
                 </button>
@@ -833,17 +1096,42 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                         </div>
                         <div className="mix-sheet-body">
                             <div className="mix-struct-note">只改这一局，下一轮生成时生效，已写出的内容不变；不影响吧台里保存的方案。</div>
-                            {panels.length ? (
-                                <div className="mix-panel-ops">
-                                    <button type="button" className="mix-dock-chip" data-on={panelsHidden ? "true" : undefined} onClick={() => setPanelsHidden((v) => !v)}>
-                                        {panelsHidden ? "显示机括界面" : "暂时收起机括界面"}
-                                    </button>
-                                    <button type="button" className="mix-dock-chip" onClick={() => { resetPanelBoxes(); onToast("机括界面已归位。"); }}>
-                                        界面归位
-                                    </button>
+                            <div className="mix-panel-ops">
+                                {panels.length ? (
+                                    <>
+                                        <button type="button" className="mix-dock-chip" data-on={panelsHidden ? "true" : undefined} onClick={() => setPanelsHidden((v) => !v)}>
+                                            {panelsHidden ? "显示机括界面" : "暂时收起机括界面"}
+                                        </button>
+                                        <button type="button" className="mix-dock-chip" onClick={() => { resetPanelBoxes(); onToast("机括界面已归位。"); }}>
+                                            界面归位
+                                        </button>
+                                    </>
+                                ) : null}
+                                <button
+                                    type="button"
+                                    className="mix-dock-chip"
+                                    data-on={session.historyLimit || histOpen ? "true" : undefined}
+                                    onClick={() => setHistOpen((v) => !v)}
+                                >
+                                    {session.historyLimit ? `回传近 ${session.historyLimit} 轮` : "回传全部历史"}
+                                </button>
+                            </div>
+                            {histOpen ? (
+                                <div className="mix-histlimit">
+                                    <span>回传轮数</span>
+                                    <input
+                                        type="range"
+                                        min={2}
+                                        max={60}
+                                        step={1}
+                                        value={session.historyLimit ?? 60}
+                                        onChange={(e) => setHistoryLimit(Number(e.target.value))}
+                                    />
+                                    <b>{session.historyLimit ?? "不限"}</b>
+                                    <button type="button" className="mix-dock-chip" onClick={() => setHistoryLimit(undefined)}>不限</button>
                                 </div>
                             ) : null}
-                            <div className="mix-bar-hint">左右滑动切换槽位 · 点击槽位换材料</div>
+                            <div className="mix-bar-hint">左右滑动切换槽位 · 点击槽位整理材料、顺序与生效条件</div>
                             <div className="mix-wheel" ref={wheelRef} onScroll={handleWheelScroll}>
                                 {MIX_SLOT_ORDER.map((kind) => {
                                     const stack = mixSlotEntries(session.recipe.slots, kind);
@@ -856,7 +1144,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                                             data-filled={mat ? "true" : undefined}
                                             data-locked={locked ? "true" : undefined}
                                             key={kind}
-                                            onClick={() => { if (!locked) setSlotPick(kind); }}
+                                            onClick={() => { if (!locked) setSlotEdit(kind); }}
                                         >
                                             <div className="mix-slot-kind">
                                                 <b>{MIX_KIND_LABELS[kind]}</b>
@@ -898,6 +1186,19 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                         </div>
                     </div>
                 </div>
+            ) : null}
+
+            {/* 局内叠层编辑：与吧台同一套（排序 / 生效条件 / 移除），改动即存、下一轮生效 */}
+            {slotEdit ? (
+                <MixSlotEditor
+                    kind={slotEdit}
+                    entries={mixSlotEntries(session.recipe.slots, slotEdit)}
+                    resolve={(id) => getMixMaterial(id)}
+                    varNames={slotVarNames}
+                    onChange={(next) => writeSlot(slotEdit, next)}
+                    onPickMore={() => setSlotPick(slotEdit)}
+                    onClose={() => setSlotEdit(null)}
+                />
             ) : null}
 
             {slotPick ? (
@@ -949,7 +1250,7 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
             {editing ? (() => {
                 const editingTurn = session.turns.find((t) => t.id === editing.id);
                 return (
-                    <div className="mix-sheet-mask" onClick={() => setEditing(null)}>
+                    <div className="mix-sheet-mask" ref={editMaskRef} onClick={() => setEditing(null)}>
                         <div className="mix-sheet" onClick={(e) => e.stopPropagation()}>
                             <div className="mix-sheet-head">
                                 <div className="mix-sheet-title">编辑消息</div>
@@ -1003,6 +1304,31 @@ export function MixologyGame({ sessionId, onBack, onToast }: GameProps) {
                     }}
                 />
             ) : null}
+
+            {editSyncId ? (() => {
+                // 替换要有这一轮记账前的底稿才做得到；底稿只属于最后生成的那一轮
+                const canReplace = session.mechanismStorePrevTurn === editSyncId && Boolean(session.mechanismStorePrev);
+                return (
+                    <div className="mix-confirm-mask" onClick={() => setEditSyncId(null)}>
+                        <div className="mix-confirm" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="同步给机括">
+                            <div className="mix-confirm-title">同步给机括？</div>
+                            <div className="mix-confirm-body">
+                                把编辑后的这一轮重新交给机括收数：标记行会被摘走，面板数据照新原文更新。
+                                {canReplace
+                                    ? <><br />「替换」先撤销这一轮机括原来记的账再重跑，一般选它；「追加」保留原账再记一遍。替换会连带丢掉这一轮之后你在机括面板里手改的内容。</>
+                                    : <><br />这一轮的记账底稿已不在（不是最后生成的那一轮），只能在现有数据上追加。</>}
+                            </div>
+                            <div className="mix-confirm-actions">
+                                <button type="button" className="mix-confirm-btn" onClick={() => setEditSyncId(null)}>不同步</button>
+                                <button type="button" className="mix-confirm-btn" onClick={() => doEditSync(editSyncId, "append")}>追加</button>
+                                {canReplace ? (
+                                    <button type="button" className="mix-confirm-btn" data-tone="primary" onClick={() => doEditSync(editSyncId, "replace")}>替换</button>
+                                ) : null}
+                            </div>
+                        </div>
+                    </div>
+                );
+            })() : null}
         </div>
     );
 }
